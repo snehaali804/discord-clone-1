@@ -1,4 +1,6 @@
 import express from 'express';
+import fs from 'fs';
+import path from 'path';
 import cors from 'cors';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
@@ -33,9 +35,17 @@ export function createApp(): express.Application {
     })
   );
 
+  const allowedOrigins = config.portableMode
+    ? [
+        config.frontendUrl,
+        `http://127.0.0.1:${config.port}`,
+        `http://localhost:${config.port}`,
+      ]
+    : config.frontendUrl;
+
   app.use(
     cors({
-      origin: config.frontendUrl,
+      origin: allowedOrigins,
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
       allowedHeaders: ['Content-Type', 'Authorization'],
@@ -98,6 +108,32 @@ export function createApp(): express.Application {
   app.use('/api/attachments', attachmentRouter);
   app.use('/api/notifications', notificationRouter);
   app.use('/api/search', searchRouter);
+
+  if (config.portableMode && config.portableWebDist) {
+    const webDist = path.resolve(config.portableWebDist);
+    const indexHtml = path.join(webDist, 'index.html');
+    if (fs.existsSync(indexHtml)) {
+      // Preserve API 404 JSON responses instead of falling back to index.html
+      app.use('/api', (_req, res) => {
+        res.status(404).json({ error: 'API endpoint not found' });
+      });
+
+      app.use(express.static(webDist, { index: false }));
+
+      // React Router SPA fallback for browser navigation (excluding API, Socket.IO, and static /assets)
+      app.use((req, res, next) => {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          next();
+          return;
+        }
+        if (req.path.startsWith('/api') || req.path.startsWith('/socket.io') || req.path.startsWith('/assets/')) {
+          next();
+          return;
+        }
+        res.sendFile(indexHtml);
+      });
+    }
+  }
 
   // Global Error Handler
   app.use(errorHandler);

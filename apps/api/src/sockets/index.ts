@@ -9,9 +9,17 @@ import { setupVoiceSocket } from './voiceSocket';
 let ioInstance: SocketIOServer | null = null;
 
 export function initializeSockets(httpServer: HttpServer): SocketIOServer {
+  const allowedOrigins = config.portableMode
+    ? [
+        config.frontendUrl,
+        `http://127.0.0.1:${config.port}`,
+        `http://localhost:${config.port}`,
+      ]
+    : config.frontendUrl;
+
   const io = new SocketIOServer(httpServer, {
     cors: {
-      origin: config.frontendUrl,
+      origin: allowedOrigins,
       credentials: true,
     },
     pingInterval: 10000,

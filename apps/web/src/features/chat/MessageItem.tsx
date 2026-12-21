@@ -424,10 +424,11 @@ export const MessageItem: React.FC<MessageItemProps> = ({
             {message.attachments && message.attachments.length > 0 && (
               <div className="flex flex-col gap-2 mt-2">
                 {message.attachments.map(att => {
-                  const isImage = att.mimeType.startsWith('image/');
-                  const downloadUrl = att.url.startsWith('/')
-                    ? att.url
-                    : `/api/attachments/${att.id}/download`;
+                  const isImage = (att.mimeType || '').startsWith('image/');
+                  const downloadUrl =
+                    att.url && att.url.startsWith('/')
+                      ? att.url
+                      : `/api/attachments/${att.id}/download`;
 
                   if (isImage) {
                     return (

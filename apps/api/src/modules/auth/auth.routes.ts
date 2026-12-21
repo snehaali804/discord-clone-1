@@ -9,7 +9,7 @@ const router = Router();
 
 const cookieOptions = {
   httpOnly: true,
-  secure: config.isProd,
+  secure: config.cookieSecure,
   sameSite: 'lax' as const,
   maxAge: 30 * 24 * 60 * 60 * 1000,
   path: '/',
