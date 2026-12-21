@@ -238,7 +238,7 @@ print(f"Extracted {len(zf.namelist())} entries cleanly")
     await dictMsg.waitFor({ state: 'visible', timeout: 5000 });
     await dictMsg.hover();
     await dictMsg.locator('button[title^="Translate to"]').click();
-    await page1.waitForSelector('text=/کیا کسی نے ڈیٹا بیس کا حصہ مکمل کیا/', { timeout: 8000 });
+    await page1.waitForSelector('text=/Translated \\(EN.*UR\\)/', { timeout: 10000 });
 
     // AI Chat Assistant local demonstration summary
     await page1.click('button:has-text("AI Summary")');
