@@ -190,11 +190,14 @@ async function main() {
   console.log(`  Bundled Node  : ${nodeVer}`);
   console.log(`  Bundled PG    : ${pgVer}`);
 
-  // 1. Clean previous portable release directory & ZIPs
+  // 1. Clean previous portable release directory contents & ZIPs (safe even if folder is open in Explorer)
   if (fs.existsSync(RELEASE_DIR)) {
-    fs.rmSync(RELEASE_DIR, { recursive: true, force: true });
+    for (const entry of fs.readdirSync(RELEASE_DIR)) {
+      fs.rmSync(path.join(RELEASE_DIR, entry), { recursive: true, force: true });
+    }
+  } else {
+    fs.mkdirSync(RELEASE_DIR, { recursive: true });
   }
-  fs.mkdirSync(RELEASE_DIR, { recursive: true });
   if (fs.existsSync(DESKTOP_ZIP)) fs.unlinkSync(DESKTOP_ZIP);
   if (!fs.existsSync(FINAL_PKG_DIR)) fs.mkdirSync(FINAL_PKG_DIR, { recursive: true });
   if (fs.existsSync(FINAL_PKG_ZIP)) fs.unlinkSync(FINAL_PKG_ZIP);
@@ -205,7 +208,7 @@ async function main() {
     fs.copyFileSync(path.join(launcherSrcDir, cmdFile), path.join(RELEASE_DIR, cmdFile));
   }
   fs.mkdirSync(path.join(RELEASE_DIR, 'launcher'), { recursive: true });
-  for (const psFile of ['start.ps1', 'stop.ps1', 'verify.ps1', 'spawn-detached.js']) {
+  for (const psFile of ['start.ps1', 'stop.ps1', 'verify.ps1']) {
     fs.copyFileSync(path.join(launcherSrcDir, psFile), path.join(RELEASE_DIR, 'launcher', psFile));
   }
 

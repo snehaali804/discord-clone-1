@@ -79,6 +79,19 @@ function checkOwnedProcessesCount(dirPrefix) {
   return parseInt(out, 10);
 }
 
+function getTerminalProcessCounts() {
+  const out = execFileSync(
+    'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+    [
+      '-NoProfile',
+      '-Command',
+      `@{ wt = @(Get-CimInstance Win32_Process -Filter "Name='WindowsTerminal.exe'").Count; oc = @(Get-CimInstance Win32_Process -Filter "Name='OpenConsole.exe'").Count } | ConvertTo-Json -Compress`,
+    ],
+    { env: CLEAN_ENV, encoding: 'utf8' }
+  ).trim();
+  return JSON.parse(out);
+}
+
 const VALID_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
@@ -109,10 +122,28 @@ print(f"Extracted {len(zf.namelist())} entries cleanly")
   console.log(`✓ 2. ZIP integrity & extraction onto "${QA_BASE}" passed (${extractOut})`);
 
   // Execute 1st Launch via START_DISCORD_CLONE.cmd cleanly under CLEAN_ENV
+  const termBase = getTerminalProcessCounts();
   console.log('⏳ 3. Running first-run START_DISCORD_CLONE.cmd (initdb + 24-table schema + demo seed)...');
   const startOut1 = await runCmdClean('START_DISCORD_CLONE.cmd', QA_APP_DIR);
   assert(startOut1.includes('STATUS: READY'), `Expected STATUS: READY, got:\n${startOut1}`);
-  console.log('✓ 3. First launch succeeded cleanly! Services live.');
+  const termAfter1 = getTerminalProcessCounts();
+  assert.strictEqual(termAfter1.wt, termBase.wt, 'Unexpected WindowsTerminal window spawned on 1st launch!');
+  assert.strictEqual(termAfter1.oc, termBase.oc, 'Unexpected OpenConsole window spawned on 1st launch!');
+
+  const pgPid1 = JSON.parse(fs.readFileSync(path.join(QA_APP_DIR, 'data', 'pids', 'postgres.pid'), 'utf8')).pid;
+  const nodePid1 = JSON.parse(fs.readFileSync(path.join(QA_APP_DIR, 'data', 'pids', 'node.pid'), 'utf8')).pid;
+
+  // Verify 2nd and 3rd invocations reuse exact existing PIDs and spawn 0 extra terminals
+  const startOutReuse2 = await runCmdClean('START_DISCORD_CLONE.cmd', QA_APP_DIR);
+  assert(startOutReuse2.includes('STATUS: READY'), startOutReuse2);
+  const startOutReuse3 = await runCmdClean('START_DISCORD_CLONE.cmd', QA_APP_DIR);
+  assert(startOutReuse3.includes('STATUS: READY'), startOutReuse3);
+  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(QA_APP_DIR, 'data', 'pids', 'postgres.pid'), 'utf8')).pid, pgPid1);
+  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(QA_APP_DIR, 'data', 'pids', 'node.pid'), 'utf8')).pid, nodePid1);
+  const termAfter3 = getTerminalProcessCounts();
+  assert.strictEqual(termAfter3.wt, termBase.wt, 'Unexpected WindowsTerminal window spawned on reuse launch!');
+  assert.strictEqual(termAfter3.oc, termBase.oc, 'Unexpected OpenConsole window spawned on reuse launch!');
+  console.log('✓ 3. First launch + 2nd/3rd reuse launches succeeded cleanly with 0 extra Windows Terminal windows!');
 
   const runtimeState = JSON.parse(
     fs.readFileSync(path.join(QA_APP_DIR, 'data', 'pids', 'runtime-state.json'), 'utf8')

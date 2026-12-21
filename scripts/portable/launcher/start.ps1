@@ -78,8 +78,358 @@ function Test-OwnedProcessAlive {
     }
 }
 
+function Start-DetachedNoWindowProcess {
+    param(
+        [string]$ExePath,
+        [string]$ArgumentsLine,
+        [string]$WorkingDir,
+        [string]$StdOutLog,
+        [string]$StdErrLog
+    )
+
+    if (-not ("PortableSilentLauncher" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class PortableSilentLauncher {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFO {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX;
+        public int dwY;
+        public int dwXSize;
+        public int dwYSize;
+        public int dwXCountChars;
+        public int dwYCountChars;
+        public int dwFillAttribute;
+        public int dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFOEX {
+        public STARTUPINFO StartupInfo;
+        public IntPtr lpAttributeList;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_INFORMATION {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public int dwProcessId;
+        public int dwThreadId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SECURITY_ATTRIBUTES {
+        public int nLength;
+        public IntPtr lpSecurityDescriptor;
+        public bool bInheritHandle;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileW(
+        string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+        ref SECURITY_ATTRIBUTES lpSecurityAttributes, uint dwCreationDisposition,
+        uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool InitializeProcThreadAttributeList(
+        IntPtr lpAttributeList, int dwAttributeCount, int dwFlags, ref IntPtr lpSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool UpdateProcThreadAttribute(
+        IntPtr lpAttributeList, uint dwFlags, IntPtr Attribute,
+        IntPtr lpValue, IntPtr cbSize, IntPtr lpPreviousValue, IntPtr lpReturnSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcessW(
+        string lpApplicationName, string lpCommandLine,
+        IntPtr lpProcessAttributes, IntPtr lpThreadAttributes,
+        bool bInheritHandles, uint dwCreationFlags,
+        IntPtr lpEnvironment, string lpCurrentDirectory,
+        ref STARTUPINFOEX lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    public static int Start(string exe, string argsLine, string cwd, string outLog, string errLog) {
+        var sa = new SECURITY_ATTRIBUTES {
+            nLength = Marshal.SizeOf<SECURITY_ATTRIBUTES>(),
+            bInheritHandle = true
+        };
+        const uint GENERIC_READ = 0x80000000;
+        const uint FILE_APPEND_SYNCHRONIZE = 0x00100004;
+        const uint SHARE_RW = 3;
+        const uint OPEN_EXISTING = 3;
+        const uint OPEN_ALWAYS = 4;
+        const uint FILE_ATTRIBUTE_NORMAL = 0x80;
+
+        IntPtr hNull = CreateFileW("NUL", GENERIC_READ, SHARE_RW, ref sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+        IntPtr hOut = CreateFileW(outLog, FILE_APPEND_SYNCHRONIZE, SHARE_RW, ref sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+        IntPtr hErr = CreateFileW(errLog, FILE_APPEND_SYNCHRONIZE, SHARE_RW, ref sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+        IntPtr INVALID = new IntPtr(-1);
+        if (hNull == INVALID || hOut == INVALID || hErr == INVALID) {
+            int err = Marshal.GetLastWin32Error();
+            if (hNull != INVALID) CloseHandle(hNull);
+            if (hOut != INVALID) CloseHandle(hOut);
+            if (hErr != INVALID) CloseHandle(hErr);
+            throw new Exception("Failed to open log/nul handles (Win32 " + err + ")");
+        }
+
+        IntPtr lpSize = IntPtr.Zero;
+        InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref lpSize);
+        IntPtr attrList = Marshal.AllocHGlobal(lpSize);
+        IntPtr[] handles = new IntPtr[] { hNull, hOut, hErr };
+        IntPtr pHandles = Marshal.AllocHGlobal(IntPtr.Size * handles.Length);
+        bool attrInitialized = false;
+
+        try {
+            if (!InitializeProcThreadAttributeList(attrList, 1, 0, ref lpSize)) {
+                throw new Exception("InitializeProcThreadAttributeList failed (Win32 " + Marshal.GetLastWin32Error() + ")");
+            }
+            attrInitialized = true;
+            Marshal.Copy(handles, 0, pHandles, handles.Length);
+            const int PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002;
+            if (!UpdateProcThreadAttribute(
+                attrList, 0, new IntPtr(PROC_THREAD_ATTRIBUTE_HANDLE_LIST),
+                pHandles, new IntPtr(IntPtr.Size * handles.Length), IntPtr.Zero, IntPtr.Zero)) {
+                throw new Exception("UpdateProcThreadAttribute failed (Win32 " + Marshal.GetLastWin32Error() + ")");
+            }
+
+            var siEx = new STARTUPINFOEX();
+            siEx.StartupInfo.cb = Marshal.SizeOf<STARTUPINFOEX>();
+            siEx.StartupInfo.dwFlags = 0x00000101; // STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES
+            siEx.StartupInfo.wShowWindow = 0; // SW_HIDE
+            siEx.StartupInfo.hStdInput = hNull;
+            siEx.StartupInfo.hStdOutput = hOut;
+            siEx.StartupInfo.hStdError = hErr;
+            siEx.lpAttributeList = attrList;
+
+            // CREATE_NO_WINDOW (0x08000000) keeps one headless console shared across postgres --forkchild
+            // without triggering Windows Terminal / OpenConsole windows, while CREATE_NEW_PROCESS_GROUP
+            // decouples Ctrl+C and EXTENDED_STARTUPINFO_PRESENT isolates inherited handles.
+            const uint CREATE_NO_WINDOW = 0x08000000;
+            const uint CREATE_NEW_PROCESS_GROUP = 0x00000200;
+            const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
+            uint flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT;
+
+            string cmdLine = string.IsNullOrEmpty(argsLine)
+                ? ("\"" + exe + "\"")
+                : ("\"" + exe + "\" " + argsLine);
+
+            PROCESS_INFORMATION pi;
+            if (!CreateProcessW(exe, cmdLine, IntPtr.Zero, IntPtr.Zero, true, flags, IntPtr.Zero, cwd, ref siEx, out pi)) {
+                throw new Exception("CreateProcessW failed (Win32 " + Marshal.GetLastWin32Error() + ")");
+            }
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            return pi.dwProcessId;
+        } finally {
+            if (attrInitialized) DeleteProcThreadAttributeList(attrList);
+            Marshal.FreeHGlobal(attrList);
+            Marshal.FreeHGlobal(pHandles);
+            CloseHandle(hNull);
+            CloseHandle(hOut);
+            CloseHandle(hErr);
+        }
+    }
+}
+"@
+    }
+
+    return [PortableSilentLauncher]::Start($ExePath, $ArgumentsLine, $WorkingDir, $StdOutLog, $StdErrLog)
+}
+
 Write-Host "=========================================" -ForegroundColor Cyan
 Write-Host "       DISCORD CLONE PORTABLE" -ForegroundColor Cyan
+function Start-DetachedNoWindowProcess {
+    param(
+        [string]$ExePath,
+        [string]$ArgumentsLine,
+        [string]$WorkingDir,
+        [string]$StdOutLog,
+        [string]$StdErrLog
+    )
+
+    if (-not ("PortableSilentLauncher" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class PortableSilentLauncher {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFO {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX;
+        public int dwY;
+        public int dwXSize;
+        public int dwYSize;
+        public int dwXCountChars;
+        public int dwYCountChars;
+        public int dwFillAttribute;
+        public int dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFOEX {
+        public STARTUPINFO StartupInfo;
+        public IntPtr lpAttributeList;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_INFORMATION {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public int dwProcessId;
+        public int dwThreadId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SECURITY_ATTRIBUTES {
+        public int nLength;
+        public IntPtr lpSecurityDescriptor;
+        public bool bInheritHandle;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileW(
+        string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+        ref SECURITY_ATTRIBUTES lpSecurityAttributes, uint dwCreationDisposition,
+        uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool InitializeProcThreadAttributeList(
+        IntPtr lpAttributeList, int dwAttributeCount, int dwFlags, ref IntPtr lpSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool UpdateProcThreadAttribute(
+        IntPtr lpAttributeList, uint dwFlags, IntPtr Attribute,
+        IntPtr lpValue, IntPtr cbSize, IntPtr lpPreviousValue, IntPtr lpReturnSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcessW(
+        string lpApplicationName, string lpCommandLine,
+        IntPtr lpProcessAttributes, IntPtr lpThreadAttributes,
+        bool bInheritHandles, uint dwCreationFlags,
+        IntPtr lpEnvironment, string lpCurrentDirectory,
+        ref STARTUPINFOEX lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    public static int Start(string exe, string argsLine, string cwd, string outLog, string errLog) {
+        var sa = new SECURITY_ATTRIBUTES {
+            nLength = Marshal.SizeOf<SECURITY_ATTRIBUTES>(),
+            bInheritHandle = true
+        };
+        const uint GENERIC_READ = 0x80000000;
+        const uint FILE_APPEND_SYNCHRONIZE = 0x00100004;
+        const uint SHARE_RW = 3;
+        const uint OPEN_EXISTING = 3;
+        const uint OPEN_ALWAYS = 4;
+        const uint FILE_ATTRIBUTE_NORMAL = 0x80;
+
+        IntPtr hNull = CreateFileW("NUL", GENERIC_READ, SHARE_RW, ref sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+        IntPtr hOut = CreateFileW(outLog, FILE_APPEND_SYNCHRONIZE, SHARE_RW, ref sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+        IntPtr hErr = CreateFileW(errLog, FILE_APPEND_SYNCHRONIZE, SHARE_RW, ref sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+        IntPtr INVALID = new IntPtr(-1);
+        if (hNull == INVALID || hOut == INVALID || hErr == INVALID) {
+            int err = Marshal.GetLastWin32Error();
+            if (hNull != INVALID) CloseHandle(hNull);
+            if (hOut != INVALID) CloseHandle(hOut);
+            if (hErr != INVALID) CloseHandle(hErr);
+            throw new Exception("Failed to open log/nul handles (Win32 " + err + ")");
+        }
+
+        IntPtr lpSize = IntPtr.Zero;
+        InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref lpSize);
+        IntPtr attrList = Marshal.AllocHGlobal(lpSize);
+        IntPtr[] handles = new IntPtr[] { hNull, hOut, hErr };
+        IntPtr pHandles = Marshal.AllocHGlobal(IntPtr.Size * handles.Length);
+        bool attrInitialized = false;
+
+        try {
+            if (!InitializeProcThreadAttributeList(attrList, 1, 0, ref lpSize)) {
+                throw new Exception("InitializeProcThreadAttributeList failed (Win32 " + Marshal.GetLastWin32Error() + ")");
+            }
+            attrInitialized = true;
+            Marshal.Copy(handles, 0, pHandles, handles.Length);
+            const int PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002;
+            if (!UpdateProcThreadAttribute(
+                attrList, 0, new IntPtr(PROC_THREAD_ATTRIBUTE_HANDLE_LIST),
+                pHandles, new IntPtr(IntPtr.Size * handles.Length), IntPtr.Zero, IntPtr.Zero)) {
+                throw new Exception("UpdateProcThreadAttribute failed (Win32 " + Marshal.GetLastWin32Error() + ")");
+            }
+
+            var siEx = new STARTUPINFOEX();
+            siEx.StartupInfo.cb = Marshal.SizeOf<STARTUPINFOEX>();
+            siEx.StartupInfo.dwFlags = 0x00000101; // STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES
+            siEx.StartupInfo.wShowWindow = 0; // SW_HIDE
+            siEx.StartupInfo.hStdInput = hNull;
+            siEx.StartupInfo.hStdOutput = hOut;
+            siEx.StartupInfo.hStdError = hErr;
+            siEx.lpAttributeList = attrList;
+
+            // CREATE_NO_WINDOW (0x08000000) keeps one headless console shared across postgres --forkchild
+            // without triggering Windows Terminal / OpenConsole windows, while CREATE_NEW_PROCESS_GROUP
+            // decouples Ctrl+C and EXTENDED_STARTUPINFO_PRESENT isolates inherited handles.
+            const uint CREATE_NO_WINDOW = 0x08000000;
+            const uint CREATE_NEW_PROCESS_GROUP = 0x00000200;
+            const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
+            uint flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT;
+
+            string cmdLine = string.IsNullOrEmpty(argsLine)
+                ? ("\"" + exe + "\"")
+                : ("\"" + exe + "\" " + argsLine);
+
+            PROCESS_INFORMATION pi;
+            if (!CreateProcessW(exe, cmdLine, IntPtr.Zero, IntPtr.Zero, true, flags, IntPtr.Zero, cwd, ref siEx, out pi)) {
+                throw new Exception("CreateProcessW failed (Win32 " + Marshal.GetLastWin32Error() + ")");
+            }
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            return pi.dwProcessId;
+        } finally {
+            if (attrInitialized) DeleteProcThreadAttributeList(attrList);
+            Marshal.FreeHGlobal(attrList);
+            Marshal.FreeHGlobal(pHandles);
+            CloseHandle(hNull);
+            CloseHandle(hOut);
+            CloseHandle(hErr);
+        }
+    }
+}
+"@
+    }
+
+    return [PortableSilentLauncher]::Start($ExePath, $ArgumentsLine, $WorkingDir, $StdOutLog, $StdErrLog)
+}
+
 Write-Host "=========================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -126,12 +476,11 @@ $ServerJs = Join-Path $Root "app\api\dist\server.js"
 $SeedJs = Join-Path $Root "app\api\dist\bootstrap\portableSeed.js"
 $WebDist = Join-Path $Root "app\web\dist"
 $WebIndex = Join-Path $WebDist "index.html"
-$SpawnJs = Join-Path $Root "launcher\spawn-detached.js"
 $SchemaSql = Join-Path $Root "bootstrap\schema.sql"
 
 $requiredFiles = @(
     $NodeExe, $PostgresExe, $InitDbExe, $PgCtlExe, $PgIsReadyExe,
-    $PsqlExe, $CreatedbExe, $ServerJs, $SeedJs, $WebIndex, $SchemaSql, $SpawnJs
+    $PsqlExe, $CreatedbExe, $ServerJs, $SeedJs, $WebIndex, $SchemaSql
 )
 
 foreach ($reqFile in $requiredFiles) {
@@ -262,11 +611,8 @@ if (-not $existingPg) {
                 Remove-Item -Path $pmFile -Force -ErrorAction SilentlyContinue
             }
         }
-        $pgArgsB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @("-D", $PgDataDir, "-p", "$PgPort", "-h", "127.0.0.1") -Compress)))
-        $spawnPgRaw = & $NodeExe $SpawnJs --exe $PostgresExe --cwd $PgBin --out $PgOutLog --err $PgLog --args-b64 $pgArgsB64
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to spawn PostgreSQL process (exit $LASTEXITCODE)."
-        }
+        $pgArgsLine = "-D `"$PgDataDir`" -p $PgPort -h 127.0.0.1"
+        $null = Start-DetachedNoWindowProcess -ExePath $PostgresExe -ArgumentsLine $pgArgsLine -WorkingDir $PgBin -StdOutLog $PgOutLog -StdErrLog $PgLog
     } catch {
         Write-StepLog "[FAIL] PostgreSQL failed to start: $_" "Red" $LauncherLog
         exit 1
@@ -356,16 +702,11 @@ if (-not $existingNode) {
     $env:UPLOAD_DIR = $UploadsDir
 
     $apiDir = Join-Path $Root "app\api"
-    $apiArgsB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @($ServerJs) -Compress)))
-    $spawnApiJson = (& $NodeExe $SpawnJs --exe $NodeExe --cwd $apiDir --out $ApiOutLog --err $ApiErrLog --args-b64 $apiArgsB64 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0 -or -not $spawnApiJson) {
-        Write-StepLog "[FAIL] Failed to start portable Node.js server." "Red" $LauncherLog
-        exit 1
-    }
-    $spawnInfo = $spawnApiJson | ConvertFrom-Json
+    $apiArgsLine = "`"$ServerJs`""
+    $nodePid = Start-DetachedNoWindowProcess -ExePath $NodeExe -ArgumentsLine $apiArgsLine -WorkingDir $apiDir -StdOutLog $ApiOutLog -StdErrLog $ApiErrLog
 
     @{
-        pid        = [int]$spawnInfo.pid
+        pid        = [int]$nodePid
         port       = $WebPort
         executable = $NodeExe
         startedAt  = (Get-Date).ToString("o")
@@ -443,5 +784,180 @@ Write-Host "Password: demo1234" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "STATUS: READY" -ForegroundColor Green
 Write-Host ""
+function Start-DetachedNoWindowProcess {
+    param(
+        [string]$ExePath,
+        [string]$ArgumentsLine,
+        [string]$WorkingDir,
+        [string]$StdOutLog,
+        [string]$StdErrLog
+    )
+
+    if (-not ("PortableSilentLauncher" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class PortableSilentLauncher {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFO {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX;
+        public int dwY;
+        public int dwXSize;
+        public int dwYSize;
+        public int dwXCountChars;
+        public int dwYCountChars;
+        public int dwFillAttribute;
+        public int dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFOEX {
+        public STARTUPINFO StartupInfo;
+        public IntPtr lpAttributeList;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_INFORMATION {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public int dwProcessId;
+        public int dwThreadId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SECURITY_ATTRIBUTES {
+        public int nLength;
+        public IntPtr lpSecurityDescriptor;
+        public bool bInheritHandle;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileW(
+        string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+        ref SECURITY_ATTRIBUTES lpSecurityAttributes, uint dwCreationDisposition,
+        uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool InitializeProcThreadAttributeList(
+        IntPtr lpAttributeList, int dwAttributeCount, int dwFlags, ref IntPtr lpSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool UpdateProcThreadAttribute(
+        IntPtr lpAttributeList, uint dwFlags, IntPtr Attribute,
+        IntPtr lpValue, IntPtr cbSize, IntPtr lpPreviousValue, IntPtr lpReturnSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcessW(
+        string lpApplicationName, string lpCommandLine,
+        IntPtr lpProcessAttributes, IntPtr lpThreadAttributes,
+        bool bInheritHandles, uint dwCreationFlags,
+        IntPtr lpEnvironment, string lpCurrentDirectory,
+        ref STARTUPINFOEX lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    public static int Start(string exe, string argsLine, string cwd, string outLog, string errLog) {
+        var sa = new SECURITY_ATTRIBUTES {
+            nLength = Marshal.SizeOf<SECURITY_ATTRIBUTES>(),
+            bInheritHandle = true
+        };
+        const uint GENERIC_READ = 0x80000000;
+        const uint FILE_APPEND_SYNCHRONIZE = 0x00100004;
+        const uint SHARE_RW = 3;
+        const uint OPEN_EXISTING = 3;
+        const uint OPEN_ALWAYS = 4;
+        const uint FILE_ATTRIBUTE_NORMAL = 0x80;
+
+        IntPtr hNull = CreateFileW("NUL", GENERIC_READ, SHARE_RW, ref sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+        IntPtr hOut = CreateFileW(outLog, FILE_APPEND_SYNCHRONIZE, SHARE_RW, ref sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+        IntPtr hErr = CreateFileW(errLog, FILE_APPEND_SYNCHRONIZE, SHARE_RW, ref sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+        IntPtr INVALID = new IntPtr(-1);
+        if (hNull == INVALID || hOut == INVALID || hErr == INVALID) {
+            int err = Marshal.GetLastWin32Error();
+            if (hNull != INVALID) CloseHandle(hNull);
+            if (hOut != INVALID) CloseHandle(hOut);
+            if (hErr != INVALID) CloseHandle(hErr);
+            throw new Exception("Failed to open log/nul handles (Win32 " + err + ")");
+        }
+
+        IntPtr lpSize = IntPtr.Zero;
+        InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref lpSize);
+        IntPtr attrList = Marshal.AllocHGlobal(lpSize);
+        IntPtr[] handles = new IntPtr[] { hNull, hOut, hErr };
+        IntPtr pHandles = Marshal.AllocHGlobal(IntPtr.Size * handles.Length);
+        bool attrInitialized = false;
+
+        try {
+            if (!InitializeProcThreadAttributeList(attrList, 1, 0, ref lpSize)) {
+                throw new Exception("InitializeProcThreadAttributeList failed (Win32 " + Marshal.GetLastWin32Error() + ")");
+            }
+            attrInitialized = true;
+            Marshal.Copy(handles, 0, pHandles, handles.Length);
+            const int PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002;
+            if (!UpdateProcThreadAttribute(
+                attrList, 0, new IntPtr(PROC_THREAD_ATTRIBUTE_HANDLE_LIST),
+                pHandles, new IntPtr(IntPtr.Size * handles.Length), IntPtr.Zero, IntPtr.Zero)) {
+                throw new Exception("UpdateProcThreadAttribute failed (Win32 " + Marshal.GetLastWin32Error() + ")");
+            }
+
+            var siEx = new STARTUPINFOEX();
+            siEx.StartupInfo.cb = Marshal.SizeOf<STARTUPINFOEX>();
+            siEx.StartupInfo.dwFlags = 0x00000101; // STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES
+            siEx.StartupInfo.wShowWindow = 0; // SW_HIDE
+            siEx.StartupInfo.hStdInput = hNull;
+            siEx.StartupInfo.hStdOutput = hOut;
+            siEx.StartupInfo.hStdError = hErr;
+            siEx.lpAttributeList = attrList;
+
+            // CREATE_NO_WINDOW (0x08000000) keeps one headless console shared across postgres --forkchild
+            // without triggering Windows Terminal / OpenConsole windows, while CREATE_NEW_PROCESS_GROUP
+            // decouples Ctrl+C and EXTENDED_STARTUPINFO_PRESENT isolates inherited handles.
+            const uint CREATE_NO_WINDOW = 0x08000000;
+            const uint CREATE_NEW_PROCESS_GROUP = 0x00000200;
+            const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
+            uint flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT;
+
+            string cmdLine = string.IsNullOrEmpty(argsLine)
+                ? ("\"" + exe + "\"")
+                : ("\"" + exe + "\" " + argsLine);
+
+            PROCESS_INFORMATION pi;
+            if (!CreateProcessW(exe, cmdLine, IntPtr.Zero, IntPtr.Zero, true, flags, IntPtr.Zero, cwd, ref siEx, out pi)) {
+                throw new Exception("CreateProcessW failed (Win32 " + Marshal.GetLastWin32Error() + ")");
+            }
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            return pi.dwProcessId;
+        } finally {
+            if (attrInitialized) DeleteProcThreadAttributeList(attrList);
+            Marshal.FreeHGlobal(attrList);
+            Marshal.FreeHGlobal(pHandles);
+            CloseHandle(hNull);
+            CloseHandle(hOut);
+            CloseHandle(hErr);
+        }
+    }
+}
+"@
+    }
+
+    return [PortableSilentLauncher]::Start($ExePath, $ArgumentsLine, $WorkingDir, $StdOutLog, $StdErrLog)
+}
+
 Write-Host "=========================================" -ForegroundColor Cyan
 exit 0
